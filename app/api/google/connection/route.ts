@@ -23,10 +23,11 @@ export async function GET() {
 
     const connection = await GoogleConnection.findOne({
       user: session.sub,
-    }).select("email googleId scopes connectedAt");
+    }).select("email googleId scopes connectedAt needsReconnect");
 
     return NextResponse.json({
       connected: Boolean(connection),
+      needsReconnect: Boolean(connection?.needsReconnect),
       account: connection
         ? {
             email: connection.email,

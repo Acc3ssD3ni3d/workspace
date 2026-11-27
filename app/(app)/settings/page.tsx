@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { api } from "@/lib/client";
 
 import {
@@ -23,6 +24,7 @@ import {
 
 type GoogleConnectionStatus = {
   connected: boolean;
+  needsReconnect?: boolean;
   account: {
     email: string;
     connectedAt: string | null;
@@ -31,6 +33,15 @@ type GoogleConnectionStatus = {
 };
 
 export default function SettingsPage() {
+  const router = useRouter();
+
+  // Name (members and admins can edit their own name)
+  const [name, setName] = useState("");
+  const [savedName, setSavedName] = useState("");
+  const [savingName, setSavingName] = useState(false);
+  const [nameError, setNameError] = useState("");
+  const [nameSuccess, setNameSuccess] = useState("");
+
   const [connection, setConnection] = useState<GoogleConnectionStatus | null>(
     null,
   );
@@ -87,11 +98,41 @@ export default function SettingsPage() {
     api("/api/account/profile")
       .then((profile) => {
         setWorkspaceEmail(profile.email || "");
+        setName(profile.name || "");
+        setSavedName(profile.name || "");
         setPersonalEmail(profile.personalEmail || "");
         setSavedPersonalEmail(profile.personalEmail || "");
       })
       .catch(() => {});
   }, []);
+
+  const saveName = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+
+    setNameError("");
+    setNameSuccess("");
+    setSavingName(true);
+
+    try {
+      const result = await api("/api/account/profile", {
+        method: "PATCH",
+        body: { name },
+      });
+
+      setName(result.name || name);
+      setSavedName(result.name || name);
+      setNameSuccess(result.message || "Your name has been updated.");
+
+      // Refresh the header / sidebar so the new name shows everywhere.
+      router.refresh();
+    } catch (err) {
+      setNameError(
+        err instanceof Error ? err.message : "Unable to save your name.",
+      );
+    } finally {
+      setSavingName(false);
+    }
+  };
 
   const savePersonalEmail = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -355,6 +396,53 @@ export default function SettingsPage() {
           )}
         </div>
 
+        {/* Name */}
+        <form
+          onSubmit={saveName}
+          className="border-t border-slate-100 p-5 sm:p-6"
+        >
+          <label
+            htmlFor="display-name"
+            className="mb-2 block text-sm font-medium text-slate-700"
+          >
+            Name
+          </label>
+
+          <div className="flex flex-col gap-3 sm:flex-row">
+            <input
+              id="display-name"
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Your full name"
+              autoComplete="name"
+              maxLength={120}
+              disabled={savingName}
+              className="inp min-w-0 flex-1"
+            />
+
+            <button
+              type="submit"
+              disabled={savingName || !name.trim() || name.trim() === savedName}
+              className="btn"
+            >
+              {savingName ? "Saving..." : "Save name"}
+            </button>
+          </div>
+
+          <p className="mt-2 text-xs text-slate-500">
+            This is the name other people see in Drive, Chat and Calendar.
+          </p>
+
+          {nameSuccess && (
+            <p className="mt-3 text-sm font-medium text-green-700">{nameSuccess}</p>
+          )}
+
+          {nameError && (
+            <p className="mt-3 text-sm font-medium text-red-600">{nameError}</p>
+          )}
+        </form>
+
         {/* Personal email */}
         <form
           onSubmit={savePersonalEmail}
@@ -610,7 +698,12 @@ export default function SettingsPage() {
                         Google account connection
                       </p>
 
-                      {connection?.connected ? (
+                      {connection?.connected && connection.needsReconnect ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-700">
+                          <AlertCircle size={13} />
+                          Reconnect needed
+                        </span>
+                      ) : connection?.connected ? (
                         <span className="inline-flex items-center gap-1 rounded-full bg-green-100 px-2.5 py-1 text-xs font-medium text-green-700">
                           <CheckCircle2 size={13} />
                           Connected
@@ -629,7 +722,7 @@ export default function SettingsPage() {
                   </div>
                 </div>
 
-                {connection?.connected ? (
+                {connection?.connected && !connection.needsReconnect ? (
                   <button
                     type="button"
                     onClick={() => void disconnectGoogle()}
@@ -651,7 +744,7 @@ export default function SettingsPage() {
                     className="inline-flex shrink-0 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700"
                   >
                     <Link2 size={16} />
-                    Connect Google
+                    {connection?.needsReconnect ? "Reconnect Google" : "Connect Google"}
                     <ExternalLink size={14} />
                   </button>
                 )}

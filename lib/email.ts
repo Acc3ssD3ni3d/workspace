@@ -481,6 +481,85 @@ If you did not request this, ignore this email.
 }
 
 // ==========================================
+// CONNECT GOOGLE REMINDER EMAIL (sent by an admin)
+// ==========================================
+
+export async function sendGoogleConnectEmail({
+  name,
+  personalEmail,
+}: {
+  name: string;
+  personalEmail: string;
+}) {
+  const client = getResend();
+  const settingsUrl = getAppUrl("/settings");
+
+  const html = emailLayout(`
+    <div style="
+      display:inline-block;
+      padding:7px 12px;
+      background:#eff6ff;
+      color:#2563eb;
+      border-radius:20px;
+      font-size:11px;
+      font-weight:bold;
+      letter-spacing:1px;
+      margin-bottom:22px;
+    ">
+      ACTION NEEDED
+    </div>
+
+    <h1 style="
+      margin:0 0 16px;
+      font-size:27px;
+      line-height:36px;
+      color:#172033;
+    ">
+      Connect your Google account
+    </h1>
+
+    <p style="
+      font-size:15px;
+      line-height:25px;
+      color:#64748b;
+    ">
+      Hello ${escapeHtml(name)},
+      <br /><br />
+      Your administrator asked you to connect your Google account to
+      EduOne Workspace. It is needed for Docs, Sheets, Calendar and Meet.
+      Sign in, open Settings and press <strong>Connect Google</strong>.
+    </p>
+
+    ${primaryButton(settingsUrl, "Open Settings →")}
+  `);
+
+  const { data, error } = await client.emails.send({
+    from: getSender(),
+    to: [personalEmail],
+    subject: "Please connect your Google account to EduOne Workspace",
+    html,
+    text: `
+Hello ${name},
+
+Your administrator asked you to connect your Google account to EduOne Workspace.
+
+Sign in, open Settings and press "Connect Google":
+${settingsUrl}
+    `,
+  });
+
+  if (error) {
+    throw new Error(error.message || "Failed to send Google reminder email");
+  }
+
+  if (!data?.id) {
+    throw new Error("Resend did not return an email ID");
+  }
+
+  return { emailId: data.id, sent: true };
+}
+
+// ==========================================
 // CALENDAR NOTIFICATION EMAIL
 // ==========================================
 

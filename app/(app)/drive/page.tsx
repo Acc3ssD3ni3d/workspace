@@ -56,6 +56,8 @@ type DriveItem = {
   role?: string;
   org?: "none" | "view" | "edit";
   isMine?: boolean;
+  // Automatic year / month / Docs folder: no Public / Private setting.
+  isSystem?: boolean;
   ownerName?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -390,12 +392,15 @@ export default function Drive() {
 
   async function updateItem(id: string, body: any) {
     try {
-      await api(`/api/files/${id}`, {
+      const result = await api(`/api/files/${id}`, {
         method: "PATCH",
         body,
       });
 
       await load();
+
+      // Saved in EduOne, but Google could not be updated (expired connection).
+      if (result?.googleWarning) setError(result.googleWarning);
     } catch (e: any) {
       setError(e.message || "Action failed.");
     }
@@ -434,8 +439,10 @@ export default function Drive() {
     }
 
     try {
-      await api(`/api/files/${id}`, { method: "DELETE" });
+      const result = await api(`/api/files/${id}`, { method: "DELETE" });
       await load();
+
+      if (result?.googleWarning) setError(result.googleWarning);
     } catch (e: any) {
       setError(e.message || "Unable to delete item.");
     }
@@ -462,6 +469,8 @@ export default function Drive() {
         setError(
           `Some items could not be deleted: ${result.failed.slice(0, 3).join("; ")}`,
         );
+      } else if (result.googleWarning) {
+        setError(result.googleWarning);
       }
     } catch (e: any) {
       setError(e.message || "Unable to empty trash.");
@@ -1046,7 +1055,7 @@ export default function Drive() {
                 const menuOpen = openMenuId === item._id;
                 const workspaceDocument = isWorkspaceDocument(item);
                 const canToggleVisibility =
-                  item.role === "owner" && view !== "trash";
+                  item.role === "owner" && view !== "trash" && !item.isSystem;
 
                 return (
                   <div
@@ -1089,7 +1098,7 @@ export default function Drive() {
                                 : sizeFmt(item.size)}
                           </p>
 
-                          {item.isMine === false && item.ownerName && (
+                          {item.isMine === false && item.ownerName && !item.isSystem && (
                             <p className="mt-0.5 truncate text-[11px] font-medium text-orange-600">
                               {item.org && item.org !== "none" && view !== "shared"
                                 ? "Public"
@@ -1154,7 +1163,7 @@ export default function Drive() {
                                 </>
                               ) : (
                                 <>
-                                  {item.role === "owner" && (
+                                  {item.role === "owner" && !item.isSystem && (
                                     <button
                                       onClick={() => setShare(item)}
                                       className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-slate-50"
@@ -1308,7 +1317,7 @@ export default function Drive() {
                                 </>
                               )}
 
-                              {item.role === "owner" && (
+                              {item.role === "owner" && !item.isSystem && (
                                 <button
                                   onClick={() => setShare(item)}
                                   title="Share"

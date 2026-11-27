@@ -17,6 +17,7 @@ export const DELETE = guard(async (_req, s) => {
 
   let deleted = 0;
   const failed: string[] = [];
+  const warnings: string[] = [];
 
   for (const entry of top) {
     // A folder deleted earlier in this loop may already have removed this one.
@@ -24,14 +25,21 @@ export const DELETE = guard(async (_req, s) => {
     if (!item) continue;
 
     try {
-      await purgeItem(item, { sub: s.sub, name: s.name });
+      await purgeItem(item, { sub: s.sub, name: s.name }, warnings);
       deleted += 1;
     } catch (error: any) {
       failed.push(`${entry.name}: ${error?.message || "could not be deleted"}`);
     }
   }
 
-  return J({ ok: failed.length === 0, deleted, failed });
+  return J({
+    ok: failed.length === 0,
+    deleted,
+    failed,
+    googleWarning: warnings.length
+      ? `Deleted in EduOne. The Google copy of ${warnings.slice(0, 3).join(", ")}${warnings.length > 3 ? ` and ${warnings.length - 3} more` : ""} was left in Google Drive because the Google connection expired.`
+      : "",
+  });
 });
 
 export const PATCH = guard(async (req, s) => {

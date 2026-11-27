@@ -1,14 +1,19 @@
-import { randomInt } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import bcrypt from "bcryptjs";
 
 import { guard, J } from "@/lib/http";
-import { User } from "@/lib/models";
+import { GoogleConnection, User } from "@/lib/models";
+import { notifyUsers } from "@/lib/notify";
 import { DOMAIN } from "@/lib/config";
 import {
   createHostingerMailbox,
   deleteHostingerMailbox,
 } from "@/lib/hostinger";
-import { sendEmployeeInvitation } from "@/lib/email";
+import {
+  sendEmployeeInvitation,
+  sendGoogleConnectEmail,
+  sendPasswordResetEmail,
+} from "@/lib/email";
 
 function generateTemporaryPassword(length = 16) {
   const upper = "ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -46,12 +51,35 @@ function isValidPersonalEmail(value: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 }
 
-// GET: List all workspace users.
-export const GET = guard(
-  async () =>
-    J(await User.find().select("-passwordHash").sort({ createdAt: 1 }).lean()),
-  true,
-);
+// GET: List all workspace users, with sign-in / password / Google status.
+export const GET = guard(async () => {
+  const users: any[] = await User.find()
+    .select("-passwordHash")
+    .sort({ createdAt: 1 })
+    .lean();
+
+  const connections: any[] = await GoogleConnection.find()
+    .select("user email connectedAt needsReconnect")
+    .lean();
+
+  const byUser = new Map(connections.map((c) => [String(c.user), c]));
+
+  return J(
+    users.map((user) => {
+      const connection = byUser.get(String(user._id));
+
+      return {
+        ...user,
+        google: {
+          connected: Boolean(connection),
+          needsReconnect: Boolean(connection?.needsReconnect),
+          email: connection?.email || "",
+          connectedAt: connection?.connectedAt || null,
+        },
+      };
+    }),
+  );
+}, true);
 
 // POST: Create mailbox, workspace account and invitation.
 export const POST = guard(async (req) => {
@@ -175,10 +203,76 @@ export const POST = guard(async (req) => {
   }
 }, true);
 
-// PATCH: Update user role, account status or password.
+// Sends the "connect your Google account" reminder (in-app + email).
+async function remindGoogle(users: any[]) {
+  let emailed = 0;
+
+  await notifyUsers(
+    users.map((user) => String(user._id)),
+    {
+      type: "system",
+      title: "Connect your Google account",
+      body: "Your administrator asked you to connect Google in Settings.",
+      link: "/settings",
+      key: "google-connect",
+    },
+  );
+
+  for (const user of users) {
+    if (user.personalEmail) {
+      try {
+        await sendGoogleConnectEmail({
+          name: user.name,
+          personalEmail: user.personalEmail,
+        });
+        emailed += 1;
+      } catch (error) {
+        console.error("Google reminder email failed:", error);
+      }
+    }
+  }
+
+  await User.updateMany(
+    { _id: { $in: users.map((user) => user._id) } },
+    { $set: { googleReminderSentAt: new Date() } },
+  );
+
+  return emailed;
+}
+
+// PATCH: Update user role, account status, name or password, or run an action:
+//   action: "resend_invitation" | "send_reset_link" | "notify_google"
+//   (notify_google with all:true reminds every active user without Google)
 export const PATCH = guard(async (req, session) => {
   const body = await req.json();
   const id = String(body.id || "").trim();
+  const action = String(body.action || "");
+
+  if (action === "notify_google" && body.all === true) {
+    const connected = await GoogleConnection.find({ needsReconnect: { $ne: true } })
+      .select("user")
+      .lean();
+
+    const connectedIds = connected.map((c: any) => c.user);
+
+    const targets: any[] = await User.find({
+      active: true,
+      _id: { $nin: connectedIds },
+    })
+      .select("name personalEmail")
+      .lean();
+
+    if (!targets.length) {
+      return J({ ok: true, message: "Everyone has already connected Google." });
+    }
+
+    const emailed = await remindGoogle(targets);
+
+    return J({
+      ok: true,
+      message: `Reminder sent to ${targets.length} user${targets.length === 1 ? "" : "s"} (${emailed} email${emailed === 1 ? "" : "s"}).`,
+    });
+  }
 
   if (!id) {
     throw new Error("User ID is required.");
@@ -190,7 +284,113 @@ export const PATCH = guard(async (req, session) => {
     throw new Error("User not found.");
   }
 
+  // ---- Actions ----
+  if (action === "resend_invitation") {
+    if (!user.personalEmail) {
+      throw new Error("This user has no personal email. Add one before resending.");
+    }
+
+    // The first password is never stored, so a new temporary password is
+    // created. The old one stops working.
+    const temporaryPassword = generateTemporaryPassword();
+    const previousHash = user.passwordHash;
+    const previousChangedAt = user.passwordChangedAt || null;
+
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { passwordHash: await bcrypt.hash(temporaryPassword, 12), passwordChangedAt: null } },
+    );
+
+    try {
+      await sendEmployeeInvitation({
+        name: user.name,
+        personalEmail: user.personalEmail,
+        companyEmail: user.email,
+        temporaryPassword,
+      });
+    } catch (error) {
+      console.error("Invitation resend failed:", error);
+
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { passwordHash: previousHash, passwordChangedAt: previousChangedAt, invitationStatus: "failed" } },
+      );
+
+      throw new Error("The invitation email could not be sent. The password was not changed.");
+    }
+
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { invitationStatus: "sent", invitationSentAt: new Date() } },
+    );
+
+    return J({
+      ok: true,
+      message: `Invitation with a new temporary password sent to ${user.personalEmail}.`,
+    });
+  }
+
+  if (action === "send_reset_link") {
+    if (!user.personalEmail) {
+      throw new Error("This user has no personal email. Add one before sending a reset link.");
+    }
+
+    const configured = process.env.APP_URL || process.env.NEXT_PUBLIC_APP_URL;
+    if (!configured) throw new Error("APP_URL is not configured.");
+
+    const token = randomBytes(32).toString("hex");
+
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          passwordResetTokenHash: createHash("sha256").update(token).digest("hex"),
+          passwordResetExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
+          passwordResetRequestedAt: new Date(),
+        },
+      },
+    );
+
+    try {
+      await sendPasswordResetEmail({
+        name: user.name,
+        personalEmail: user.personalEmail,
+        resetUrl: `${configured.replace(/\/$/, "")}/reset-password?token=${token}`,
+      });
+    } catch (error) {
+      await User.updateOne(
+        { _id: user._id },
+        { $set: { passwordResetTokenHash: "", passwordResetExpiresAt: null } },
+      );
+      console.error("Reset link email failed:", error);
+      throw new Error("The reset email could not be sent.");
+    }
+
+    return J({ ok: true, message: `Password reset link sent to ${user.personalEmail}.` });
+  }
+
+  if (action === "notify_google") {
+    const emailed = await remindGoogle([user]);
+
+    return J({
+      ok: true,
+      message: emailed
+        ? `${user.name} was notified in the app and by email.`
+        : `${user.name} was notified in the app (no email sent).`,
+    });
+  }
+
   const updates: Record<string, unknown> = {};
+
+  // Admins can edit anyone's name (users edit their own in Settings).
+  if (body.name !== undefined) {
+    const name = String(body.name).replace(/\s+/g, " ").trim();
+
+    if (!name) throw new Error("Name cannot be empty.");
+    if (name.length > 120) throw new Error("Name is too long.");
+
+    updates.name = name;
+  }
 
   if (typeof body.active === "boolean" && id !== String(session.sub)) {
     updates.active = body.active;
@@ -221,6 +421,9 @@ export const PATCH = guard(async (req, session) => {
     }
 
     updates.passwordHash = await bcrypt.hash(password, 12);
+
+    // A password chosen by an admin is temporary: the user should change it.
+    updates.passwordChangedAt = id === String(session.sub) ? new Date() : null;
   }
 
   if (Object.keys(updates).length === 0) {

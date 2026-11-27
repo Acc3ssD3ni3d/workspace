@@ -3,6 +3,7 @@ import { google } from "googleapis";
 import { guard, J } from "@/lib/http";
 import { Item } from "@/lib/models";
 import { getGoogleClient } from "@/lib/google-tokens";
+import { ensureFolder } from "@/lib/drive-structure";
 
 export const runtime = "nodejs";
 
@@ -10,28 +11,9 @@ const DOC_MIME = "application/x-workspace-doc";
 const SHEET_MIME = "application/x-workspace-sheet";
 
 async function getDocsFolder(owner: string) {
-  let folder = await Item.findOne({
-    owner,
-    type: "folder",
-    name: "Docs",
-    parent: null,
-    trashed: false,
-  });
-
-  if (!folder) {
-    folder = await Item.create({
-      name: "Docs",
-      type: "folder",
-      parent: null,
-      owner,
-      size: 0,
-      uploaded: 0,
-      storageProvider: "local",
-      trashed: false,
-    });
-  }
-
-  return folder;
+  // One Docs folder per user. Concurrent requests (Docs + Sheets pages)
+  // can no longer create two, and any existing duplicate is merged.
+  return ensureFolder(String(owner), null, "Docs", false);
 }
 
 // ------------------------------------

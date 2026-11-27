@@ -53,6 +53,7 @@ export const PATCH = guard(async (req, session) => {
   }
 
   user.passwordHash = await bcrypt.hash(newPassword, 12);
+  user.passwordChangedAt = new Date();
 
   await user.save();
 

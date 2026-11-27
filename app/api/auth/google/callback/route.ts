@@ -107,6 +107,8 @@ export async function GET(request: NextRequest) {
       tokenExpiresAt: tokens.expiry_date ? new Date(tokens.expiry_date) : null,
       scopes: tokens.scope ? tokens.scope.split(" ") : [],
       connectedAt: new Date(),
+      needsReconnect: false,
+      lastError: "",
     };
 
     if (tokens.refresh_token) {

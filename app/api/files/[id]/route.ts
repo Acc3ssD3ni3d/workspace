@@ -12,6 +12,8 @@ import {
 } from "@/lib/sftp";
 
 import { getGoogleClient } from "@/lib/google-tokens";
+import { isGoogleAuthError } from "@/lib/google-errors";
+import { isSystemItem } from "@/lib/drive-structure";
 
 export const runtime = "nodejs";
 
@@ -612,6 +614,18 @@ export const PATCH = guard(async (req, s, { params }) => {
 
   const googleFile = isGoogleFile(it);
 
+  // Automatic folders (year / month / Docs) have no Public / Private setting.
+  // Share the files and folders inside them instead.
+  if (("shared" in b || "org" in b) && (await isSystemItem(it))) {
+    throw new Error(
+      "Year and month folders cannot be made public or shared. Change the visibility of the files and folders inside them.",
+    );
+  }
+
+  // Set when Google could not be updated because the owner's Google
+  // connection expired. The change is still saved in the Drive.
+  let googleWarning = "";
+
   // Individual Google sharing remains managed directly in Google.
   // Organisation visibility is synchronised with Drive.
   if (googleFile && "shared" in b) {
@@ -662,15 +676,24 @@ export const PATCH = guard(async (req, s, { params }) => {
   // Synchronise trash/restore with Google.
   if (typeof b.trashed === "boolean") {
     if (googleFile && b.trashed !== oldTrashed) {
-      const drive = await getGoogleDrive(String(it.owner));
+      try {
+        const drive = await getGoogleDrive(String(it.owner));
 
-      await drive.files.update({
-        fileId: it.googleFileId,
-        requestBody: {
-          trashed: b.trashed,
-        },
-        fields: "id,trashed",
-      });
+        await drive.files.update({
+          fileId: it.googleFileId,
+          requestBody: {
+            trashed: b.trashed,
+          },
+          fields: "id,trashed",
+        });
+      } catch (error: any) {
+        // Expired / revoked Google connection must not block deleting or
+        // restoring the item in EduOne.
+        if (!isGoogleAuthError(error)) throw error;
+
+        googleWarning =
+          "Moved in EduOne, but the Google copy was not updated because the Google connection expired. Reconnect Google in Settings.";
+      }
     }
 
     it.trashed = b.trashed;
@@ -739,28 +762,34 @@ export const PATCH = guard(async (req, s, { params }) => {
     );
   }
 
-  return J(it);
+  return J(googleWarning ? { ...it.toObject(), googleWarning } : it);
 });
 
 // ------------------------------------
 // RECURSIVE DELETE
 // ------------------------------------
 
-async function rm(it: any, session: any) {
+async function rm(it: any, session: any, warnings: string[] = []) {
   if (it.type === "folder") {
     const children = await Item.find({
       parent: it._id,
     });
 
     for (const child of children) {
-      await rm(child, session);
+      await rm(child, session, warnings);
     }
   } else if (isGoogleFile(it)) {
-    const drive = await getGoogleDrive(String(it.owner));
+    try {
+      const drive = await getGoogleDrive(String(it.owner));
 
-    await drive.files.delete({
-      fileId: it.googleFileId,
-    });
+      await drive.files.delete({
+        fileId: it.googleFileId,
+      });
+    } catch (error: any) {
+      if (!isGoogleAuthError(error)) throw error;
+
+      warnings.push(it.name);
+    }
   } else {
     await deleteStoredFile(String(it._id));
   }
@@ -773,9 +802,14 @@ async function rm(it: any, session: any) {
 export const DELETE = guard(async (_r, s, { params }) => {
   const it = await load(Item, params.id, s, "owner");
 
-  await rm(it, s);
+  const warnings: string[] = [];
+
+  await rm(it, s, warnings);
 
   return J({
     ok: true,
+    googleWarning: warnings.length
+      ? `Deleted in EduOne. The Google copy of ${warnings.slice(0, 3).join(", ")} was left in Google Drive because the Google connection expired.`
+      : "",
   });
 });

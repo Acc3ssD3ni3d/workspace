@@ -36,6 +36,7 @@ export async function POST(req: Request) {
     }
 
     user.passwordHash = await bcrypt.hash(password, 12);
+    user.passwordChangedAt = new Date();
     user.passwordResetTokenHash = "";
     user.passwordResetExpiresAt = null;
     user.passwordResetRequestedAt = null;

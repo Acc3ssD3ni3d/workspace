@@ -2,6 +2,13 @@ import { guard, J } from "@/lib/http";
 import { Item, User } from "@/lib/models";
 import { load, roleOf } from "@/lib/perm";
 import { QUOTA } from "@/lib/config";
+import {
+  consolidateRoot,
+  equivalentFolderIds,
+  isMonthName,
+  isRootSystemName,
+  isSystemFolder,
+} from "@/lib/drive-structure";
 
 const usedBytes = async () =>
   (
@@ -14,6 +21,12 @@ const usedBytes = async () =>
       },
     ])
   )[0]?.t || 0;
+
+async function parentOf(folder: any) {
+  return folder.parent
+    ? Item.findById(folder.parent).select("name parent").lean()
+    : null;
+}
 
 // ------------------------------------
 // GET DRIVE ITEMS
@@ -32,13 +45,44 @@ export const GET = guard(async (req, s) => {
 
   let q: any;
 
+  // Folders whose public files are also shown inside the folder being opened
+  // (the matching year / month / Docs folders of other people).
+  let mergedParents: string[] = [];
+  let openedParent: any = null;
+
+  if (view === "mine" && !parent) {
+    // Merge duplicate automatic folders (2026, 2027, Docs ...) of this user.
+    try {
+      await consolidateRoot(String(s.sub));
+    } catch (error) {
+      console.error("Folder consolidation failed:", error);
+    }
+  }
+
   if (view === "trash") {
     // TRASH: only my own deleted items.
     q = { owner: s.sub, trashed: true, chatAttachment: { $ne: true } };
   } else if (parent) {
     // INSIDE A FOLDER: everything in it that I am allowed to open.
-    await load(Item, parent, s);
+    const folder = await load(Item, parent, s);
+    openedParent = folder;
     q = { parent, ...visible };
+
+    // Inside my own year / month / Docs folder, also show the files other
+    // people made public in their matching folder.
+    if (String(folder.owner) === String(s.sub) && isSystemFolder(folder, await parentOf(folder))) {
+      mergedParents = await equivalentFolderIds(folder);
+
+      if (mergedParents.length) {
+        q = {
+          ...visible,
+          $or: [
+            { parent },
+            { parent: { $in: mergedParents }, org: { $in: ["view", "edit"] } },
+          ],
+        };
+      }
+    }
   } else if (view === "shared") {
     // SHARED WITH ME: only items another person shared with me directly.
     q = { ...visible, owner: { $ne: s.sub }, "shared.user": s.sub };
@@ -53,7 +97,20 @@ export const GET = guard(async (req, s) => {
     };
   }
 
-  const items = await Item.find(q).sort({ type: -1, name: 1 }).lean();
+  let items: any[] = await Item.find(q).sort({ type: -1, name: 1 }).lean();
+
+  // Never list other people's automatic folders next to mine (that is what
+  // created the "2026 / 2027 / Docs" duplicates with Public and Private tags).
+  const foreignParents = new Set(mergedParents);
+  items = items.filter((item: any) => {
+    if (String(item.owner) === String(s.sub) || item.type !== "folder") return true;
+
+    const atRoot = !item.parent && !parent && isRootSystemName(item.name);
+    const inMerged = item.parent && foreignParents.has(String(item.parent)) &&
+      (isMonthName(item.name) || item.system === true);
+
+    return !(atRoot || inMerged);
+  });
 
   // Names of the people who own items that are not mine.
   const otherOwners = [
@@ -72,6 +129,7 @@ export const GET = guard(async (req, s) => {
       role: await roleOf(item, s),
       isMine: String(item.owner) === String(s.sub),
       ownerName: ownerName.get(String(item.owner)) || "",
+      isSystem: isSystemFolder(item, openedParent),
       googleFileId: item.googleFileId || "",
       googleWebViewLink: item.googleWebViewLink || "",
       googleResourceType: item.googleResourceType || "",
@@ -112,6 +170,19 @@ export const POST = guard(async (req, s) => {
 
   // Create folder
   if (b.type === "folder") {
+    // Never create two folders with the same name in the same place.
+    const sameName = await Item.exists({
+      owner: s.sub,
+      parent,
+      type: "folder",
+      name,
+      trashed: false,
+    });
+
+    if (sameName) {
+      throw new Error("A folder with this name already exists here.");
+    }
+
     const folder = await Item.create({
       name,
       type: "folder",

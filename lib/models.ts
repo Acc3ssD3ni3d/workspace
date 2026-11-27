@@ -99,6 +99,53 @@ const userSchema = new Schema(
       type: Date,
       default: null,
     },
+
+    // Sign-in tracking (shown in Admin > Users)
+    firstLoginAt: {
+      type: Date,
+      default: null,
+    },
+
+    lastLoginAt: {
+      type: Date,
+      default: null,
+    },
+
+    loginCount: {
+      type: Number,
+      default: 0,
+    },
+
+    // null = the temporary / admin-set password has not been changed yet
+    passwordChangedAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Last time an admin asked this user to connect Google
+    googleReminderSentAt: {
+      type: Date,
+      default: null,
+    },
+
+    // Password recovery (used by /api/auth/forgot-password and reset-password)
+    passwordResetTokenHash: {
+      type: String,
+      default: "",
+      select: false,
+    },
+
+    passwordResetExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+
+    passwordResetRequestedAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
   },
   { timestamps: true },
 );
@@ -249,6 +296,13 @@ const itemSchema = new Schema(
     // ------------------------------------
 
     trashed: {
+      type: Boolean,
+      default: false,
+    },
+
+    // Automatic folders (year / month / Docs). They have no Public / Private
+    // setting; only the files and folders inside them do.
+    system: {
       type: Boolean,
       default: false,
     },
@@ -733,6 +787,17 @@ const googleConnectionSchema = new Schema(
     connectedAt: {
       type: Date,
       default: Date.now,
+    },
+
+    // Set when Google rejects the saved token (expired / revoked).
+    needsReconnect: {
+      type: Boolean,
+      default: false,
+    },
+
+    lastError: {
+      type: String,
+      default: "",
     },
   },
   { timestamps: true },

@@ -1,5 +1,5 @@
 import { guard, J } from "@/lib/http";
-import { Item } from "@/lib/models";
+import { consolidateRoot, ensureFolder, monthFolderName } from "@/lib/drive-structure";
 
 /* ==========================================================================
    SMART DRIVE STRUCTURE
@@ -21,30 +21,13 @@ import { Item } from "@/lib/models";
    Returns the folders for the CURRENT month so the Drive page can open
    them automatically.
    ========================================================================== */
-const MONTHS = [
-  "January", "February", "March", "April", "May", "June",
-  "July", "August", "September", "October", "November", "December",
-];
-
-const monthFolderName = (index: number) =>
-  `${String(index + 1).padStart(2, "0")} - ${MONTHS[index]}`;
-
 // One run at a time per user, so two quick requests cannot create duplicates.
 const running = new Map<string, Promise<any>>();
 
-async function ensureFolder(owner: string, parent: string | null, name: string) {
-  const existing: any = await Item.findOne({ owner, parent, type: "folder", name })
-    .select("_id name trashed")
-    .lean();
-
-  if (existing) return existing.trashed ? null : existing;
-
-  return Item.create({
-    name, type: "folder", parent, owner, storageProvider: "local", trashed: false,
-  });
-}
-
 async function build(owner: string) {
+  // Merge any duplicate automatic folders created earlier.
+  await consolidateRoot(owner);
+
   const now = new Date();
   const year = now.getFullYear();
   const month = now.getMonth();
