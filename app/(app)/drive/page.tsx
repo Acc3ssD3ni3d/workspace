@@ -6,6 +6,7 @@ import {
   Folder,
   FolderPlus,
   Upload,
+  FolderUp,
   Search,
   Grid2X2,
   List,
@@ -76,6 +77,73 @@ type UploadItem = {
   done?: boolean;
   err?: string;
 };
+
+/* ==========================================================================
+   UPLOAD HELPERS: pick files / whole folders (button or drag and drop)
+   ========================================================================== */
+const UPLOAD_PARALLEL = 3; // files uploaded at the same time
+const SKIP_FILES = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
+
+// One thing the user picked. `path` keeps the folder structure,
+// e.g. "Photos/Trip/img1.jpg". An entry without `file` is an (empty) folder.
+type PickedItem = { file?: File; path: string };
+
+const readBatch = (reader: any) =>
+  new Promise<any[]>((resolve, reject) => reader.readEntries(resolve, reject));
+
+async function readAllEntries(dir: any): Promise<any[]> {
+  const reader = dir.createReader();
+  const all: any[] = [];
+
+  for (;;) {
+    const batch = await readBatch(reader);
+    if (!batch.length) return all;
+    all.push(...batch);
+  }
+}
+
+async function walkEntry(entry: any, prefix: string, out: PickedItem[]) {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) =>
+      entry.file(resolve, reject),
+    );
+    out.push({ file, path: prefix + entry.name });
+    return;
+  }
+
+  if (entry.isDirectory) {
+    const here = prefix + entry.name;
+    out.push({ path: here });
+
+    for (const child of await readAllEntries(entry)) {
+      await walkEntry(child, here + "/", out);
+    }
+  }
+}
+
+// Files and folders dropped onto the page (folders are read recursively).
+async function collectDropped(dt: DataTransfer): Promise<PickedItem[]> {
+  const entries = Array.from(dt.items || [])
+    .map((item: any) =>
+      typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null,
+    )
+    .filter(Boolean);
+
+  if (entries.length) {
+    const out: PickedItem[] = [];
+    for (const entry of entries) await walkEntry(entry, "", out);
+    return out;
+  }
+
+  return Array.from(dt.files).map((file) => ({ file, path: file.name }));
+}
+
+// Files chosen with the "Upload files" / "Upload folder" buttons.
+const fromInput = (files: FileList): PickedItem[] =>
+  Array.from(files).map((file) => ({
+    file,
+    path: (file as any).webkitRelativePath || file.name,
+  }));
 
 const isWorkspaceDocument = (item: DriveItem) =>
   item.mime === WORKSPACE_DOC || item.mime === WORKSPACE_SHEET;
@@ -178,6 +246,7 @@ export default function Drive() {
   const smartStarted = useRef(false);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const parent = path.at(-1)?._id || "";
 
   // Close the open menu when clicking outside or pressing Escape.
@@ -250,123 +319,208 @@ export default function Drive() {
     openCurrentMonth().finally(() => setSmartReady(true));
   }, [openCurrentMonth]);
 
+  /* ==========================================================================
+     UPLOADS: many files, whole folders, drag and drop
+     ========================================================================== */
+  const loadRef = useRef(load);
+  loadRef.current = load;
+
+  // Refresh the list a moment after a file finishes (not once per file).
+  const reloadTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleReload = () => {
+    if (reloadTimer.current) clearTimeout(reloadTimer.current);
+    reloadTimer.current = setTimeout(() => loadRef.current(), 400);
+  };
+
   const updateUpload = (id: string, changes: Partial<UploadItem>) => {
     setUploads((current) =>
       current.map((item) => (item.id === id ? { ...item, ...changes } : item)),
     );
   };
 
-  async function uploadFile(file: File) {
-    if (file.size === 0) {
-      const id = crypto.randomUUID();
-
-      setUploads((current) => [
-        ...current,
-        {
-          id,
-          name: file.name,
-          pct: 0,
-          err: "Empty files are not supported yet.",
-        },
-      ]);
-
-      return;
-    }
-
-    const id = crypto.randomUUID();
-
-    setUploads((current) => [...current, { id, name: file.name, pct: 0 }]);
-
+  // Creates a folder inside `parentId`, or reuses the one that is already there.
+  async function ensureFolder(parentId: string, name: string): Promise<string> {
     try {
-      const item = await api("/api/files", {
+      const folder = await api("/api/files", {
         method: "POST",
-        body: {
-          type: "file",
-          name: file.name,
-          size: file.size,
-          mime: file.type || "application/octet-stream",
-          parent,
-        },
+        body: { type: "folder", name, parent: parentId },
       });
 
-      let offset = 0;
-
-      while (offset < file.size) {
-        let completed = false;
-
-        for (let attempt = 0; attempt < 6 && !completed; attempt++) {
-          try {
-            const response = await fetch(`/api/files/${item._id}`, {
-              method: "PUT",
-              headers: {
-                "Upload-Offset": String(offset),
-              },
-              body: file.slice(offset, offset + CHUNK),
-            });
-
-            if (response.ok) {
-              const result = await response.json();
-              offset = result.offset;
-              completed = true;
-            } else {
-              const head = await fetch(`/api/files/${item._id}`, {
-                method: "HEAD",
-              });
-
-              if (head.ok) {
-                const actualOffset = Number(
-                  head.headers.get("upload-offset") || 0,
-                );
-
-                if (actualOffset > offset) {
-                  offset = actualOffset;
-                  completed = true;
-                } else {
-                  throw new Error("Upload could not continue.");
-                }
-              } else {
-                throw new Error("Upload failed.");
-              }
-            }
-          } catch (e) {
-            if (attempt === 5) throw e;
-
-            await new Promise((resolve) =>
-              setTimeout(resolve, 1200 * (attempt + 1)),
-            );
-
-            const head = await fetch(`/api/files/${item._id}`, {
-              method: "HEAD",
-            }).catch(() => null);
-
-            if (head?.ok) {
-              offset = Number(head.headers.get("upload-offset") || offset);
-
-              if (offset >= file.size) completed = true;
-            }
-          }
-        }
-
-        if (!completed && offset < file.size) {
-          throw new Error("Network problem. Please retry.");
-        }
-
-        updateUpload(id, {
-          pct: Math.min(100, Math.round((offset / file.size) * 100)),
-        });
-      }
-
-      updateUpload(id, { pct: 100, done: true });
-      await load();
+      return folder._id;
     } catch (e: any) {
-      updateUpload(id, {
-        err: e.message || "Upload failed.",
-      });
+      if (!/already exists/i.test(e?.message || "")) throw e;
+
+      const data = await api(
+        `/api/files?view=mine&parent=${parentId}&t=${Date.now()}`,
+      );
+      const found = (data.items || []).find(
+        (i: DriveItem) => i.type === "folder" && i.name === name && i.isMine,
+      );
+
+      if (!found) throw e;
+      return found._id;
     }
   }
 
-  function handleFiles(files: FileList | File[]) {
-    Array.from(files).forEach(uploadFile);
+  // Uploads ONE file into the folder `parentId`. Progress goes to row `id`.
+  async function uploadOne(file: File, id: string, parentId: string) {
+    if (file.size === 0) throw new Error("Skipped: empty file");
+
+    const item = await api("/api/files", {
+      method: "POST",
+      body: {
+        type: "file",
+        name: file.name,
+        size: file.size,
+        mime: file.type || "application/octet-stream",
+        parent: parentId,
+      },
+    });
+
+    let offset = 0;
+
+    while (offset < file.size) {
+      let completed = false;
+
+      for (let attempt = 0; attempt < 6 && !completed; attempt++) {
+        try {
+          const response = await fetch(`/api/files/${item._id}`, {
+            method: "PUT",
+            headers: {
+              "Upload-Offset": String(offset),
+            },
+            body: file.slice(offset, offset + CHUNK),
+          });
+
+          if (response.ok) {
+            const result = await response.json();
+            offset = result.offset;
+            completed = true;
+          } else {
+            const head = await fetch(`/api/files/${item._id}`, {
+              method: "HEAD",
+            });
+
+            if (head.ok) {
+              const actualOffset = Number(
+                head.headers.get("upload-offset") || 0,
+              );
+
+              if (actualOffset > offset) {
+                offset = actualOffset;
+                completed = true;
+              } else {
+                throw new Error("Upload could not continue.");
+              }
+            } else {
+              throw new Error("Upload failed.");
+            }
+          }
+        } catch (e) {
+          if (attempt === 5) throw e;
+
+          await new Promise((resolve) =>
+            setTimeout(resolve, 1200 * (attempt + 1)),
+          );
+
+          const head = await fetch(`/api/files/${item._id}`, {
+            method: "HEAD",
+          }).catch(() => null);
+
+          if (head?.ok) {
+            offset = Number(head.headers.get("upload-offset") || offset);
+
+            if (offset >= file.size) completed = true;
+          }
+        }
+      }
+
+      if (!completed && offset < file.size) {
+        throw new Error("Network problem. Please retry.");
+      }
+
+      updateUpload(id, {
+        pct: Math.min(100, Math.round((offset / file.size) * 100)),
+      });
+    }
+
+    updateUpload(id, { pct: 100, done: true });
+    scheduleReload();
+  }
+
+  // Entry point for everything the user picks or drops. Folders are rebuilt
+  // inside the folder that is open now (same names, same structure), and
+  // several files upload at the same time.
+  async function startUpload(picked: PickedItem[]) {
+    const clean = picked.filter(
+      (p) => !SKIP_FILES.has(p.path.split("/").pop() || ""),
+    );
+
+    if (!clean.length) return;
+
+    const baseParent = parent; // the folder that is open right now
+    const dirIds = new Map<string, Promise<string>>();
+
+    // id of the folder for a path like "Photos/Trip" (created once, reused)
+    const dirId = (dirPath: string): Promise<string> => {
+      if (!dirPath) return Promise.resolve(baseParent);
+
+      let found = dirIds.get(dirPath);
+
+      if (!found) {
+        const cut = dirPath.lastIndexOf("/");
+        const up = cut < 0 ? "" : dirPath.slice(0, cut);
+        const name = dirPath.slice(cut + 1);
+
+        found = dirId(up).then((parentId) => ensureFolder(parentId, name));
+        dirIds.set(dirPath, found);
+      }
+
+      return found;
+    };
+
+    // Folders that contain no files (only possible with drag and drop).
+    for (const dir of clean.filter((p) => !p.file)) {
+      try {
+        await dirId(dir.path);
+      } catch (e: any) {
+        setError(e.message || "Could not create folder.");
+      }
+    }
+
+    const jobs = clean
+      .filter((p) => p.file)
+      .map((p) => ({ file: p.file as File, path: p.path, id: crypto.randomUUID() }));
+
+    if (jobs.length) {
+      setUploads((current) => [
+        ...current,
+        ...jobs.map((job) => ({ id: job.id, name: job.path, pct: 0 })),
+      ]);
+    }
+
+    let next = 0;
+
+    const worker = async () => {
+      while (next < jobs.length) {
+        const job = jobs[next++];
+
+        try {
+          const cut = job.path.lastIndexOf("/");
+          const folderId = await dirId(cut < 0 ? "" : job.path.slice(0, cut));
+
+          await uploadOne(job.file, job.id, folderId);
+        } catch (e: any) {
+          updateUpload(job.id, { err: e.message || "Upload failed." });
+        }
+      }
+    };
+
+    await Promise.all(
+      Array.from({ length: Math.min(UPLOAD_PARALLEL, jobs.length) }, worker),
+    );
+
+    await loadRef.current();
   }
 
   async function createFolder() {
@@ -563,6 +717,7 @@ export default function Drive() {
 
   const completeUploads = uploads.filter((u) => u.done).length;
   const activeUploads = uploads.filter((u) => !u.done && !u.err).length;
+  const failedUploads = uploads.filter((u) => u.err).length;
 
   const closeMenu = () => setOpenMenuId(null);
 
@@ -582,9 +737,13 @@ export default function Drive() {
         e.preventDefault();
         setDragging(false);
 
-        if (view !== "trash" && e.dataTransfer.files.length) {
-          handleFiles(e.dataTransfer.files);
-        }
+        if (view === "trash") return;
+        if (!Array.from(e.dataTransfer.types || []).includes("Files")) return;
+
+        // files AND folders (folders are read with all their sub-folders)
+        collectDropped(e.dataTransfer)
+          .then(startUpload)
+          .catch((err) => setError(err?.message || "Could not read the dropped items."));
       }}
     >
       {/* Header */}
@@ -624,6 +783,14 @@ export default function Drive() {
               </button>
 
               <button
+                onClick={() => folderInputRef.current?.click()}
+                className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-semibold text-slate-700 shadow-sm transition hover:bg-slate-50"
+              >
+                <FolderUp size={17} />
+                Upload folder
+              </button>
+
+              <button
                 onClick={() => inputRef.current?.click()}
                 className="inline-flex items-center gap-2 rounded-xl bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700"
               >
@@ -631,13 +798,27 @@ export default function Drive() {
                 Upload files
               </button>
 
+              {/* several files at once */}
               <input
                 ref={inputRef}
                 type="file"
                 multiple
                 hidden
                 onChange={(e) => {
-                  if (e.target.files) handleFiles(e.target.files);
+                  if (e.target.files) startUpload(fromInput(e.target.files));
+                  e.target.value = "";
+                }}
+              />
+
+              {/* one or more whole folders (keeps the sub-folders) */}
+              <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                hidden
+                {...({ webkitdirectory: "", directory: "" } as any)}
+                onChange={(e) => {
+                  if (e.target.files) startUpload(fromInput(e.target.files));
                   e.target.value = "";
                 }}
               />
@@ -752,7 +933,7 @@ export default function Drive() {
               <span className="text-sm font-semibold">Quick tip</span>
             </div>
             <p className="text-xs leading-5 text-slate-600">
-              Drag and drop files anywhere in this Drive area to upload them.
+              Drag and drop files or whole folders anywhere in this Drive area to upload them.
             </p>
           </div>
         </aside>
@@ -900,7 +1081,7 @@ export default function Drive() {
                 </button>
               </div>
 
-              <div className="space-y-3">
+              <div className="max-h-72 space-y-3 overflow-y-auto pr-1">
                 {uploads.map((upload) => (
                   <div key={upload.id}>
                     <div className="mb-1 flex items-center justify-between gap-3 text-xs">
@@ -940,6 +1121,7 @@ export default function Drive() {
 
               <p className="mt-3 text-xs text-slate-400">
                 {activeUploads} active · {completeUploads} completed
+                {failedUploads > 0 && ` · ${failedUploads} failed`}
               </p>
             </div>
           )}
@@ -967,10 +1149,10 @@ export default function Drive() {
               <div className="rounded-3xl border-2 border-dashed border-blue-500 bg-white p-12 text-center shadow-2xl">
                 <CloudUpload size={48} className="mx-auto mb-4 text-blue-600" />
                 <h3 className="text-xl font-bold text-slate-900">
-                  Drop your files here
+                  Drop your files or folders here
                 </h3>
                 <p className="mt-2 text-sm text-slate-500">
-                  Your files will be uploaded to this folder.
+                  They will be uploaded to this folder.
                 </p>
               </div>
             </div>
@@ -1025,6 +1207,12 @@ export default function Drive() {
                       className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
                     >
                       New folder
+                    </button>
+                    <button
+                      onClick={() => folderInputRef.current?.click()}
+                      className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+                    >
+                      Upload folder
                     </button>
                     <button
                       onClick={() => inputRef.current?.click()}

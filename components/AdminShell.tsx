@@ -13,6 +13,7 @@ import {
   X,
   Search,
   ChevronRight,
+  ArrowLeft,
 } from "lucide-react";
 import { useState } from "react";
 import NotificationBell from "./NotificationBell";
@@ -69,7 +70,19 @@ export default function AdminShell({ user, children }: AdminShellProps) {
         </button>
       </div>
 
-      <div className="px-4 pt-7">
+      {/* Back to the normal workspace (Overview, Drive, Docs ...) */}
+      <div className="px-4 pt-5">
+        <Link
+          href="/home"
+          onClick={() => setMobileOpen(false)}
+          className="flex items-center gap-3 rounded-lg border border-slate-200 px-3 py-2.5 text-sm font-semibold text-slate-700 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700"
+        >
+          <ArrowLeft size={18} />
+          Back to workspace
+        </Link>
+      </div>
+
+      <div className="px-4 pt-6">
         <p className="mb-3 px-3 text-[11px] font-semibold uppercase tracking-[1.2px] text-slate-400">
           Administration
         </p>
@@ -156,6 +169,14 @@ export default function AdminShell({ user, children }: AdminShellProps) {
           </div>
 
           <div className="flex items-center gap-3">
+            <Link
+              href="/home"
+              className="hidden items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 sm:flex"
+            >
+              <ArrowLeft size={16} />
+              Workspace
+            </Link>
+
             <NotificationBell />
 
             <div className="hidden text-right sm:block">
